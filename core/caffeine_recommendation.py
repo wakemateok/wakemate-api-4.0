@@ -4,6 +4,7 @@ from psycopg2.extras import execute_values
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 from .baseline_rt import compute_baseline_rt
+from .model_params import DEFAULTS, load_params_by_user
 from .period_validation import first_recommendation_overlap, utc
 from .time_context import taipei_time
 
@@ -260,26 +261,7 @@ def run_caffeine_recommendation(conn, user_params_map: Optional[Dict] = None, *,
     validation_now = utc(reference_time or datetime.now(timezone.utc))
     try:
         # 載入使用者參數
-        if user_params_map is None:
-            user_params_map = {}
-            try:
-                query = """
-                    SELECT user_id, m_c, k_a, k_c, trait_alertness, p0_value
-                    FROM users_params
-                """
-                if only_user_id is not None:
-                    query += " WHERE user_id = %s"
-                cur.execute(query, (only_user_id,) if only_user_id is not None else None)
-                for r in cur.fetchall():
-                    user_params_map[r[0]] = {
-                        "m_c": float(r[1]) if r[1] is not None else 1.0,
-                        "k_a": float(r[2]) if r[2] is not None else 1.25,
-                        "k_c": float(r[3]) if r[3] is not None else 0.20,
-                        "trait": float(r[4] or 0.0),
-                        "p0_value": float(r[5] or 270.0)
-                    }
-            except Exception:
-                user_params_map = {}
+        params_by_user = load_params_by_user(cur, user_params_map, only_user_id)
 
         user_ids = [only_user_id] if only_user_id is not None else _get_distinct_user_ids(cur)
         if not user_ids:
@@ -338,12 +320,9 @@ def run_caffeine_recommendation(conn, user_params_map: Optional[Dict] = None, *,
                   AND recommended_caffeine_intake_timing >= %s
             """, (latest_source_ts, db_now, uid, db_now))
 
-            params = user_params_map.get(
-                uid,
-                {"m_c": 1.0, "k_a": 1.25, "k_c": 0.20, "trait": 0.0, "p0_value": 270.0}
-            )
-            m_c, k_a, k_c, trait, p0_value = (
-                params["m_c"], params["k_a"], params["k_c"], params["trait"], params["p0_value"]
+            params = params_by_user.get(str(uid), DEFAULTS)
+            m_c, k_a, k_c, p0_value = (
+                params["m_c"], params["k_a"], params["k_c"], params["p0_value"]
             )
 
             # 取該使用者資料
@@ -401,7 +380,7 @@ def run_caffeine_recommendation(conn, user_params_map: Optional[Dict] = None, *,
 
                 # initialize g_PD and apply existing real intakes so the simulation reflects reality
                 g_PD = np.ones(len(time_index), dtype=float)
-                intake_time_to_amount = {}
+                intake_times = set()
 
                 for (take_ts, amt) in caf_rows:
                     if take_ts is None:
@@ -410,18 +389,10 @@ def run_caffeine_recommendation(conn, user_params_map: Optional[Dict] = None, *,
                     # 將攝取時間投影到 time_index 的 index
                     hour_idx = int((take_ts - period_start).total_seconds() // 3600)
 
-                    # 只在合理範圍內套用，避免數值不穩
-                    if -len(time_index) <= hour_idx < len(time_index) + 1:
-                        try:
-                            _apply_dose_to_gpd(g_PD, float(amt), hour_idx, m_c, k_a, k_c)
-                        except Exception:
-                            pass
-
-                    # exact-time skip logic（避免同一 timestamp 推薦重複）
-                    try:
-                        intake_time_to_amount[take_ts] = intake_time_to_amount.get(take_ts, 0.0) + float(amt)
-                    except Exception:
-                        pass
+                    # A short target window does not erase earlier caffeine exposure.
+                    if hour_idx < len(time_index):
+                        _apply_dose_to_gpd(g_PD, float(amt), hour_idx, m_c, k_a, k_c)
+                    intake_times.add(take_ts)
 
                 # Later windows must include doses already planned in earlier windows.
                 for _, amount, take_ts, _ in all_insert_rows:
@@ -452,7 +423,7 @@ def run_caffeine_recommendation(conn, user_params_map: Optional[Dict] = None, *,
                         continue
 
                     # 如果該 exact timestamp 已有實際攝取，跳過推薦
-                    if now_dt in intake_time_to_amount:
+                    if now_dt in intake_times:
                         continue
 
                     dose_needed = _compute_precise_dose_for_hour(

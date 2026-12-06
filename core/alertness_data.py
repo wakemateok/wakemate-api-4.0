@@ -4,6 +4,7 @@ from datetime import timedelta
 from psycopg2.extras import execute_values
 from typing import Dict, Optional
 from .baseline_rt import compute_baseline_rt
+from .model_params import DEFAULTS, load_params_by_user
 from .period_validation import first_recommendation_overlap
 
 
@@ -80,26 +81,7 @@ def run_alertness_data(conn, user_params_map: Optional[Dict] = None, *, only_use
     """
     cur = conn.cursor()
     try:
-        if user_params_map is None:
-            user_params_map = {}
-            try:
-                query = """
-                    SELECT user_id, m_c, k_a, k_c, trait_alertness, p0_value
-                    FROM users_params
-                """
-                if only_user_id is not None:
-                    query += " WHERE user_id = %s"
-                cur.execute(query, (only_user_id,) if only_user_id is not None else None)
-                for r in cur.fetchall():
-                    user_params_map[r[0]] = {
-                        "m_c": float(r[1]) if r[1] is not None else 1.0,
-                        "k_a": float(r[2]) if r[2] is not None else 1.25,
-                        "k_c": float(r[3]) if r[3] is not None else 0.20,
-                        "trait": float(r[4] or 0.0),
-                        "p0_value": float(r[5] or 270.0)
-                    }
-            except Exception:
-                user_params_map = {}
+        params_by_user = load_params_by_user(cur, user_params_map, only_user_id)
 
         user_ids = [only_user_id] if only_user_id is not None else _get_user_ids_for_alertness(cur)
         if not user_ids:
@@ -171,15 +153,11 @@ def run_alertness_data(conn, user_params_map: Optional[Dict] = None, *, only_use
             """, (uid,))
             rec_rows = cur.fetchall()
 
-            params = user_params_map.get(
-                uid,
-                {"m_c": 1.0, "k_a": 1.25, "k_c": 0.20, "trait": 0.0, "p0_value": 270.0}
-            )
+            params = params_by_user.get(str(uid), DEFAULTS)
             m_c = params["m_c"]
             k_a = params["k_a"]
             k_c = params["k_c"]
-            trait = params.get("trait", 0.0)
-            P0_base = params.get("p0_value", 270.0)
+            P0_base = params["p0_value"]
 
             min_start = min(
                 min(r[0] for r in sleep_rows),
@@ -205,17 +183,15 @@ def run_alertness_data(conn, user_params_map: Optional[Dict] = None, *, only_use
 
             # ---------- P_t_no_caffeine ----------
             P_t_no_caffeine = np.zeros(len(time_index), dtype=float)
-            P0_values = np.zeros(len(time_index), dtype=float)
 
             for i, now_dt in enumerate(time_index):
                 # p0_value 已含 trait，所以這裡 trait 傳 0.0 避免 double count
                 base_rt = compute_baseline_rt(now_dt, sleep_rows, P0_base, trait=0.0)
                 P_t_no_caffeine[i] = base_rt
-                P0_values[i] = base_rt
 
             # ---------- P0_values ----------
             # 依照你目前的設計，P0_values 存個人化清醒度基線
-            P0_values = np.full(len(time_index), P0_base + trait, dtype=float)
+            P0_values = np.full(len(time_index), P0_base, dtype=float)
 
             # ---------- g_PD_real ----------
             g_PD_real = np.ones(len(time_index), dtype=float)
