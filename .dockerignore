@@ -13,3 +13,5 @@ __pycache__
 *.p12
 *.pfx
 node_modules
+**/client_secret*.json
+**/wakemate-feedback-gmail.json

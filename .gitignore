@@ -66,6 +66,8 @@ coverage.xml
 .env
 .env.*
 *.env
+client_secret*.json
+wakemate-feedback-gmail.json
 
 # IDEs
 .vscode/
