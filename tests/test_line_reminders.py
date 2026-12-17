@@ -547,7 +547,59 @@ class LineReminderTests(unittest.TestCase):
                 patch("app.line_client.fetch_profile", return_value=line_user_id):
             callback = self.client.get("/line/login/callback", params={"code": "auth-code", "state": state})
         self.assertEqual(callback.status_code, 200, callback.text)
+        self.assertIn("line_bind=linked", callback.text)
+        self.assertIn("location.replace", callback.text)
         return self.db.query(LineBinding).filter(LineBinding.user_id == self.user_id).one()
+
+    def test_callback_reports_cancel_failure_expiry_and_duplicate_binding(self):
+        cancelled = self.client.get("/line/login/callback", params={"error": "access_denied"})
+        self.assertEqual(cancelled.status_code, 400)
+        self.assertIn("已取消 LINE 授權。", cancelled.text)
+        self.assertIn("line_bind=cancelled", cancelled.text)
+
+        failed = self.client.get("/line/login/callback")
+        self.assertEqual(failed.status_code, 400)
+        self.assertIn("line_bind=failed", failed.text)
+
+        self.db.add(LineBindState(
+            state="expired-state",
+            user_id=self.user_id,
+            language_code="zh",
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        ))
+        self.db.commit()
+        expired = self.client.get("/line/login/callback", params={"code": "auth-code", "state": "expired-state"})
+        self.assertEqual(expired.status_code, 400)
+        self.assertIn("line_bind=expired", expired.text)
+
+        other_id = uuid4()
+        self.db.add(models.User(
+            user_id=other_id,
+            name="Other",
+            email="other-line@example.com",
+            hashed_password="unused",
+        ))
+        self.db.add(LineBinding(user_id=other_id, line_user_id="U-taken", enabled=True, language_code="zh"))
+        self.db.commit()
+        headers = self.login_headers()
+        env = {
+            "LINE_LOGIN_CHANNEL_ID": "1234567890",
+            "LINE_LOGIN_CHANNEL_SECRET": "login-secret",
+            "LINE_LOGIN_CALLBACK_URL": "https://wakemate.wakemateok.workers.dev/line/login/callback",
+        }
+        with patch.dict(os.environ, env):
+            started = self.client.post("/line/bind/start", headers=headers, json={"language_code": "zh"})
+        self.assertEqual(started.status_code, 200, started.text)
+        state = self.db.query(LineBindState).filter(
+            LineBindState.user_id == self.user_id,
+            LineBindState.state != "expired-state",
+        ).one().state
+        with patch("app.line_client.exchange_code", return_value="access"), \
+                patch("app.line_client.fetch_profile", return_value="U-taken"):
+            taken = self.client.get("/line/login/callback", params={"code": "auth-code", "state": state})
+        self.assertEqual(taken.status_code, 409)
+        self.assertIn("line_bind=taken", taken.text)
+        self.assertIsNone(self.db.query(LineBinding).filter(LineBinding.user_id == self.user_id).first())
 
     def test_friend_first_does_not_bind_until_web_login(self):
         followed = self.signed_webhook([{"type": "follow", "source": {"userId": "U-friend-first"}}])

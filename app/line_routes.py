@@ -1,8 +1,10 @@
 """LINE Login binding and reminder controls. LINE Login is used only to bind an account."""
+import json
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from html import escape
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -88,26 +90,28 @@ def line_callback(
     error: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
-    site = escape(line_client.public_url())
+    site = line_client.public_url()
+    if error == "access_denied":
+        return HTMLResponse(_page("已取消 LINE 授權。", site, "cancelled"), status_code=400)
     if error or not code or not state:
-        return HTMLResponse(_page("LINE 綁定未完成。", site), status_code=400)
+        return HTMLResponse(_page("LINE 綁定未完成。", site, "failed"), status_code=400)
     row = db.query(LineBindState).filter(LineBindState.state == state).first()
     expires = row.expires_at if row is not None else None
     if expires is not None and expires.tzinfo is None:
         expires = expires.replace(tzinfo=timezone.utc)
     if row is None or row.used_at is not None or expires is None or expires <= _now():
-        return HTMLResponse(_page("LINE 綁定連結已失效。", site), status_code=400)
+        return HTMLResponse(_page("LINE 綁定連結已失效。", site, "expired"), status_code=400)
     row.used_at = _now()
     db.commit()
     try:
         access_token = line_client.exchange_code(code)
         line_user_id = line_client.fetch_profile(access_token)
     except RuntimeError:
-        return HTMLResponse(_page("LINE 綁定失敗，請回到 WakeMate 再試一次。", site), status_code=400)
+        return HTMLResponse(_page("LINE 綁定失敗，請回到 WakeMate 再試一次。", site, "failed"), status_code=400)
 
     taken = db.query(LineBinding).filter(LineBinding.line_user_id == line_user_id).first()
     if taken is not None and taken.user_id != row.user_id:
-        return HTMLResponse(_page("這個 LINE 帳號已綁定其他 WakeMate 帳號。", site), status_code=409)
+        return HTMLResponse(_page("這個 LINE 帳號已綁定其他 WakeMate 帳號。", site, "taken"), status_code=409)
 
     binding = db.query(LineBinding).filter(LineBinding.user_id == row.user_id).first()
     if binding is None:
@@ -121,7 +125,7 @@ def line_callback(
     if binding.linked_at is None:
         binding.linked_at = _now()
     db.commit()
-    return HTMLResponse(_page("LINE 帳號已綁定。請回到 WakeMate。", site))
+    return HTMLResponse(_page("LINE 帳號已綁定。請回到 WakeMate。", site, "linked"))
 
 
 @router.post("/line/enable")
@@ -195,10 +199,19 @@ def internal_dispatch(request: Request, db: Session = Depends(get_db)):
     return dispatch_due_reminders(db)
 
 
-def _page(message, site):
+def notification_return_url(site, result):
+    base = (site or "").strip().rstrip("/") or "https://wakemate.wakemateok.workers.dev"
+    return f"{base}/?line_bind={quote(result)}"
+
+
+def _page(message, site, result):
+    target = notification_return_url(site, result)
+    href = escape(target, quote=True)
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><title>WakeMate</title></head>"
+        "<!doctype html><html><head><meta charset='utf-8'><title>WakeMate</title>"
+        f"<meta http-equiv='refresh' content='0;url={href}'></head>"
         "<body style='font-family:sans-serif;background:#fff;color:#60371F;padding:24px'>"
-        f"<p>{escape(message)}</p><p><a href='{site}'>前往 WakeMate</a></p>"
+        f"<p>{escape(message)}</p><p><a href='{href}'>返回通知中心</a></p>"
+        f"<script>location.replace({json.dumps(target)})</script>"
         "</body></html>"
     )
